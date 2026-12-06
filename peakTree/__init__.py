@@ -121,6 +121,19 @@ def smooth_doppler(Z, noise, window=5, kernel='gauss', domain='log', fill=1.0,
     
 
 
+# radar settings, stored as scalar variables in each dataset (i.e. per chirp
+# for the RPG) by load_rpgbinary and load_znc
+RADAR_PARAMS = {
+    'nfft': {'long_name': 'Number of Doppler bins (RPG SpecN, MIRA nfft)', 'units': '1'},
+    'nyquist_velocity': {'long_name': 'Nyquist velocity (RPG MaxVel, MIRA NyquistVelocity)', 'units': 'm s-1'},
+    'n_rep': {'long_name': 'Number of chirps/pulses per sample (RPG ChirpReps, MIRA nfft*nave)', 'units': '1'},
+    'integration_time': {'long_name': 'Integration time (RPG SeqIntTime, MIRA nfft*nave/prf)', 'units': 's'},
+    'range_resolution': {'long_name': 'Range resolution (RPG dR, MIRA drg)', 'units': 'm'},
+    'range_min': {'long_name': 'Lower range limit (RPG RangeMin, MIRA first range gate)', 'units': 'm'},
+    'range_max': {'long_name': 'Upper range limit (RPG RangeMax, MIRA last range gate)', 'units': 'm'},
+}
+
+
 def load_rpgbinary(filename):
     """load the rpg LV0 files into a xr.datatree structure
     
@@ -193,6 +206,11 @@ def load_rpgbinary(filename):
                 Z=(('time', 'range', 'doppler'), Z),
                 Zcx=(('time', 'range', 'doppler'), Zcx),
                 noise=(('time', 'range'), noise_combined),
+                **{k: ((), header[h][sel_chirp], RADAR_PARAMS[k]) for k, h in [
+                    ('nfft', 'SpecN'), ('nyquist_velocity', 'MaxVel'),
+                    ('n_rep', 'ChirpReps'), ('integration_time', 'SeqIntTime'),
+                    ('range_resolution', 'dR'), ('range_min', 'RangeMin'),
+                    ('range_max', 'RangeMax')]},
                 ),
             coords=dict(
                 time=('time', ts.astype('datetime64[ms]')),
@@ -228,6 +246,17 @@ def load_znc(filename, global_attrs=False):
     if global_attrs:
         attrs = dict(ds.attrs)
         attrs.update({v: ds[v].values.item() for v in ['prf', 'nfft', 'nave']})
+    # radar settings as scalar variables, same names as in load_rpgbinary
+    nfft, prf, nave = (ds[v].values.item() for v in ['nfft', 'prf', 'nave'])
+    radar_params = {
+        'nfft': nfft,
+        'nyquist_velocity': ds['NyquistVelocity'].values.item(),
+        'n_rep': nfft*nave,
+        'integration_time': nfft*nave/prf,
+        'range_resolution': ds['drg'].values.item(),
+        'range_min': ds['range'].values[0],
+        'range_max': ds['range'].values[-1],
+    }
     ds['time'] = (ds['time']*1e6 + ds['microsec']).astype('datetime64[us]')
     print(f"ds {ds.nbytes / 2**20:.2f} MiB")
 
@@ -266,6 +295,7 @@ def load_znc(filename, global_attrs=False):
             "Zcx": Zcx,
             "noise": noise,
             "noise_cx": noise_cx,
+            **{k: ((), v, RADAR_PARAMS[k]) for k, v in radar_params.items()},
         },
         attrs=attrs,
     )
