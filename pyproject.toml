@@ -21,7 +21,7 @@ classifiers = [
     "Topic :: Scientific/Engineering",
 ]
 dependencies = [
-  "numpy==2.1",
+  "numpy==2.3.5",
   "matplotlib",
   "xarray",
   "netCDF4",

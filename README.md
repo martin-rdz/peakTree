@@ -7,6 +7,8 @@ Software for converting multi-peaked (cloud) radar Doppler spectra into a binary
 > [!IMPORTANT]
 > At the moment a refactoring is ongoing, aiming for a more flexible structure and utilizing xarray for generic data handling. The original version is still available [peakTree_legacy](https://github.com/martin-rdz/peakTree_legacy)
 
+The runscripts are now part of a separate repository [peakTree runscripts](https://github.com/martin-rdz/peakTree_runscripts).
+
 Technical documentation is available at [peakTree-doc](https://martin-rdz.github.io/peakTree-doc/)
 
 ## Binary tree structure
