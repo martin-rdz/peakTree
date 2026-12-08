@@ -1,7 +1,7 @@
 # %% [markdown]
 # # RPGFMCW E2E comparison
 # 
-# Aim is to compare lv0 (binary) processed peakTree with lv1 (binary/netcdf?)
+# Aim is to compare lv0 (binary) processed peakTree with lv1 (binary/netcdf)
 
 # %%
 import datetime 
@@ -22,9 +22,9 @@ sys.path.append('../../../peakTree/')
 import peakTree
 
 # %%
-filename = Path("/data/userdata/miratools/case_cloudlab/220220_020002_P02_ZEN.LV0")
+filename = Path("data_test_cases/220220_020002_P02_ZEN.LV0")
 
-file_ref = filename.parent / filename.with_suffix('.LV1.NC')
+file_ref = filename.with_suffix('.LV1.NC')
 print(file_ref)
 
 # %%
@@ -46,6 +46,7 @@ dt_input = peakTree.map_over_dataset_nested_args(dt_input, noise_thresholding, {
 meta={
     'Z': ['M0', 'M1', 'M2', 'M3', 'P'],
     'Zcx': ['M0', 'P'],
+    'Zco': ['M0'],
     }
 
 
@@ -59,8 +60,11 @@ dt_rect = peakTree.to_tree(
 combined_ds = xr.concat([dt_rect[child].to_dataset() for child in dt_rect.keys()], dim='range')
 
 # %%
+#combined_ds['LDR'] = xr.where(
+#    combined_ds['Zcx_M0'] < 10**(-49/10), -999, combined_ds['Zcx_M0'] / combined_ds['Z_M0'])
+# Zco is the noise masked version of Z (and thus closer to the rpg processing)
 combined_ds['LDR'] = xr.where(
-    combined_ds['Zcx_M0'] < 10**(-49/10), -999, combined_ds['Zcx_M0'] / combined_ds['Z_M0'])
+    combined_ds['Zcx_M0'] < 10**(-49/10), -999, combined_ds['Zcx_M0'] / combined_ds['Zco_M0'])
 
 # %%
 

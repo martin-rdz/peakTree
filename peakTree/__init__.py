@@ -133,10 +133,32 @@ RADAR_PARAMS = {
     'range_max': {'long_name': 'Upper range limit (RPG RangeMax, MIRA last range gate)', 'units': 'm'},
 }
 
-
-def load_rpgbinary(filename):
+def load_rpgbinary(filename, ldr_offset_db=-50.0):
     """load the rpg LV0 files into a xr.datatree structure
-    
+
+    Parameters
+    ----------
+    filename : str
+        input rpg LV0 binary file
+    ldr_offset_db: float
+        radar-PC 'LDR Offset' (default -50 dB)
+
+
+
+    Returns
+    -------
+    xr.DataTree
+        per chirp with
+        Z: co-polar spectrum, noise subtracted; sums to LV1 Ze.
+            LDR mode: TotSpec (= V). 
+            STSR: TotSpec = (V+H+2Re)/4, the slanted co channel / 2.
+        Zcx: cross-polar spectrum, noise subtracted, 0 where invalid.
+            LDR mode: HSpec. 
+            STSR: slanted cross channel / 2.
+        Zco: co-polar signal on the lines where Zcx is valid, 0 elsewhere.
+            sum(Zcx)/sum(Zco) is the RPG LDR (STSR: SLDR, which RPG sums over the strongest block).
+        noise, noise_cx: mean noise per Doppler line of Z and Zcx.
+
     .. TODO::
         maybe track the chirp boundaries also in output file
     """
@@ -155,10 +177,12 @@ def load_rpgbinary(filename):
     else:
         raise NotImplementedError("DualPol mode note defined")
     print("PolMode ", PolMode)
-    
+    if header['CompEna'] == 0:
+        raise NotImplementedError("CompEna=0 (uncompressed spectra) not supported")
+
     # inheriting the time probably does not make sense if we want to do individual resampling
     datatree = xr.DataTree(name='root')
-    
+
     rg = header['RAlts']
     chirp_start_indices = header['RngOffs']
     no_chirps = chirp_start_indices.shape[0]
@@ -167,65 +191,105 @@ def load_rpgbinary(filename):
     #print(f'range bins per chirp {bins_per_chirp} {bins_per_chirp.shape}')
     specN = header['SpecN']
     #print('SpecN', specN)
-    
+
     velocity_vector = header['velocity_vectors']
-    
+
     rg_chirp_map = np.repeat(np.arange(no_chirps), bins_per_chirp)
+
+    # anything belwo 1.1e-10 should be empty signal (AM, pers communication)
+    thres = 1.1e-10
+    # number of averaged spectra, sets the noise threshold Pn*(1 + NoiseFilt/sqrt(n_avg))
+    n_avg = (2 * header['ChirpReps'] // specN - 1) * (2 * header['ChirpFFTNo'] - 1)
+    if PolMode == 'STSR' and np.any(np.abs(data['Elev'] - 90.0) >= 1.0):
+        log.warning("STSR off zenith: the assumption on computing SLDR might break here")
+    # TotSpec = (V+H+2Re)/4 has noise ~(Nv+Nh)/4, TotSpec = (V+H)/2 has ~(Nv+Nh)/2
+    totspec_convention = None
 
     for sel_chirp in range(no_chirps):
 
+        # rpgpy centres the shorter spectra in the longest one
         specN_half = int(specN[sel_chirp]/2)
         spec_midpoint = int(data['TotSpec'].shape[2]/2)
 
         specslice = slice(spec_midpoint-specN_half, spec_midpoint+specN_half)
         print('specslice', specslice)
-        # ignore the scaling for now
-        spec_tot = data['TotSpec'][:,rg_chirp_map == sel_chirp, specslice]
-        spec_h = data['HSpec'][:,rg_chirp_map == sel_chirp, specslice]
-        spec_cov_re = data['ReVHSpec'][:,rg_chirp_map == sel_chirp, specslice]
-        spec_cov_im = data['ImVHSpec'][:,rg_chirp_map == sel_chirp, specslice]
-        spec_v = 4 * spec_tot - spec_h - 2 * spec_cov_re
-        # adding the noise omitted here
+        # compressed spectra are already noise subtracted
+        spec_tot = data['TotSpec'][:,rg_chirp_map == sel_chirp, specslice].astype(np.float64)
+        spec_h = data['HSpec'][:,rg_chirp_map == sel_chirp, specslice].astype(np.float64)
+        spec_cov_re = data['ReVHSpec'][:,rg_chirp_map == sel_chirp, specslice].astype(np.float64)
+        spec_cov_im = data['ImVHSpec'][:,rg_chirp_map == sel_chirp, specslice].astype(np.float64)
+        # mean noise per Doppler bin; in STSR TotNoisePow is the V-channel noise
         noise_v = data['TotNoisePow'][:,rg_chirp_map == sel_chirp]/specN[sel_chirp]
         noise_h = data['HNoisePow'][:,rg_chirp_map == sel_chirp]/specN[sel_chirp]
 
-        spec_h += noise_h[...,np.newaxis]
-        spec_v += noise_v[...,np.newaxis]
-        noise_combined = (noise_v + noise_h) / 2
-
-        # quality filters suggested by Alexander
-        mask = (spec_tot < 1.1e-10) | (spec_h < 1.1e-10)
-
-        rhv = np.sqrt(spec_cov_re**2 + spec_cov_im**2) / np.sqrt(spec_v * spec_h)
+        tot_valid = spec_tot > thres
+        h_valid = spec_h > thres
 
         if PolMode == 'STSR':
-            Z = (spec_v + spec_h)*(1+rhv) / 2 - noise_combined[...,np.newaxis]
-            Zcx = (spec_v + spec_h)*(1-rhv) / 2 - noise_combined[...,np.newaxis]
-            # Comparison with the LV1 files indicates, that the reflectivity might
-            # be a factor of 2 (3dB) too high
-            Z /= 2
-            Zcx /= 2
-            noise_combined /= 2
+            k_thres = header['NoiseFilt'] / np.sqrt(n_avg[sel_chirp])
+            # sensitivity level
+            sl_v = data['SLv'][:,rg_chirp_map == sel_chirp]
+            sl_h = data['SLh'][:,rg_chirp_map == sel_chirp]
+            # in STSR, SLv is the threshold of the combined spectrum -> its noise level
+            noise_tot = sl_v / k_thres
+            if totspec_convention is None:
+                occ = (noise_v > 0) & (noise_h > 0)
+                totspec_convention = np.median(
+                    noise_tot[occ] / (0.5 * (noise_v[occ] + noise_h[occ]))) < 0.75
+                print('STSR combined spectrum', '(V+H+2Re)/4' if totspec_convention else '(V+H)/2')
+
+            # V_raw + H_raw follows exactly from TotSpec; H_raw is exact where H had signal,
+            # elsewhere (H noise-stripped) it is estimated
+            if totspec_convention:
+                spec_vh = 4 * (spec_tot + noise_tot[...,np.newaxis]) - 2 * spec_cov_re
+            else:
+                spec_vh = 2 * (spec_tot + noise_tot[...,np.newaxis])
+            spec_h_raw = np.where(h_valid, spec_h + noise_h[...,np.newaxis],
+                                  np.minimum(spec_vh / 2, noise_h[...,np.newaxis] * (1 + k_thres)))
+            spec_v_raw = spec_vh - spec_h_raw
+            # noise stripped V, as RPG does it
+            spec_v = np.where(
+                spec_v_raw >= noise_v[...,np.newaxis] * (1 + k_thres),
+                spec_v_raw - noise_v[...,np.newaxis], 0)
+            valid = tot_valid & (spec_v > thres) & h_valid
+            noise_combined = (noise_v + noise_h) / 2
+
+            with np.errstate(divide='ignore', invalid='ignore'):
+                # slanted channels from the correlation coefficient 
+                rhv = np.sqrt(spec_cov_re**2 + spec_cov_im**2) / np.sqrt(
+                    (spec_v + noise_v[...,np.newaxis]) * (spec_h + noise_h[...,np.newaxis]))
+                P = (spec_v + noise_v[...,np.newaxis] + spec_h + noise_h[...,np.newaxis]) / 2
+                Zco = P*(1+rhv) - noise_combined[...,np.newaxis]
+                Zcx = P*(1-rhv) - noise_combined[...,np.newaxis]
+                # RPG drops weak or inconsistent lines
+                sl_thres = ((sl_v + sl_h) / 2)[...,np.newaxis]
+                valid &= ~((Zco <= 0) | (Zcx <= 0) | (
+                    ((Zcx < sl_thres) | (Zco < sl_thres)) & (Zcx / Zco > 1e-3)))
+            # LDR offset is subtracted from the summed ratio -> per line Zcx - offs*Zco;
+            # factor 2 so Zco, Zcx have the same scale as TotSpec (= B_cc/2)
+            Zcx = np.where(valid, (Zcx - 10**(ldr_offset_db/10) * Zco) / 2, 0)
+            Zco = np.where(valid, Zco / 2, 0)
+            Z = np.where(tot_valid, spec_tot, 0)
+            noise_cx = noise_combined / 2
+            noise_combined = noise_tot
         elif PolMode == 'LDR':
-            Z = spec_tot
-            Zcx = spec_h
+            # TotSpec = V (co), HSpec = H (cross), both already noise stripped
+            valid = tot_valid & h_valid
+            Z = np.where(tot_valid, spec_tot, 0)
+            Zcx = np.where(valid, spec_h, 0)
+            Zco = np.where(valid, spec_tot, 0)
             noise_combined = noise_v
-            Z = xr.where(Z < 1e-8, 0, Z) # not quite sure here
-            noise_h_thres = (noise_h*1.01)[...,np.newaxis]
-            Zcx = xr.where(Zcx < noise_h_thres, 0, Zcx) # from a single spectrum
+            noise_cx = noise_h
 
         print(Z.shape)
-
-
-        Z[np.isnan(Z)] = 0
-        Z[mask] = 0
-        Zcx[np.isnan(Zcx)] = 0
 
         ds = xr.Dataset(
             data_vars = dict(
                 Z=(('time', 'range', 'doppler'), Z),
                 Zcx=(('time', 'range', 'doppler'), Zcx),
+                Zco=(('time', 'range', 'doppler'), Zco),
                 noise=(('time', 'range'), noise_combined),
+                noise_cx=(('time', 'range'), noise_cx),
                 **{k: ((), header[h][sel_chirp], RADAR_PARAMS[k]) for k, h in [
                     ('nfft', 'SpecN'), ('nyquist_velocity', 'MaxVel'),
                     ('n_rep', 'ChirpReps'), ('integration_time', 'SeqIntTime'),
@@ -237,16 +301,15 @@ def load_rpgbinary(filename):
                 range=('range', rg[rg_chirp_map == sel_chirp]),
                 doppler=('doppler', velocity_vector[sel_chirp,specslice]),
                 ),
-            #attrs=dict(),
+            attrs=dict(pol_mode=PolMode),
         )
-        if PolMode == 'LDR':
-            ds['noise_cx'] = (('time', 'range'), noise_h)
         datatree[f"chirp{sel_chirp+1}"] = xr.DataTree(ds)
 
     return datatree
 
 
-def load_znc(filename, global_attrs=False):
+
+def load_znc(filename,global_attrs=False):    
     """load the Metek MIRA znc spectra into a xr.Dataset
 
     Parameters
