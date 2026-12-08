@@ -144,6 +144,17 @@ def load_rpgbinary(filename):
     header, data = read_rpg(filename)
     offset = (datetime.datetime(2001,1,1) - datetime.datetime(1970, 1, 1)).total_seconds()
     ts = offset*1e3 + data['Time']*1e3 + data['MSec']
+
+    print('software version', header['SWVersion'])
+
+    PolMode = 'None'
+    if header['DualPol'] == 1:
+        PolMode = 'LDR'
+    elif header['DualPol'] == 2:
+        PolMode = 'STSR'
+    else:
+        raise NotImplementedError("DualPol mode note defined")
+    print("PolMode ", PolMode)
     
     # inheriting the time probably does not make sense if we want to do individual resampling
     datatree = xr.DataTree(name='root')
@@ -187,15 +198,24 @@ def load_rpgbinary(filename):
 
         rhv = np.sqrt(spec_cov_re**2 + spec_cov_im**2) / np.sqrt(spec_v * spec_h)
 
-        Z = (spec_v + spec_h)*(1+rhv) / 2 - noise_combined[...,np.newaxis]
-        Zcx = (spec_v + spec_h)*(1-rhv) / 2 - noise_combined[...,np.newaxis]
+        if PolMode == 'STSR':
+            Z = (spec_v + spec_h)*(1+rhv) / 2 - noise_combined[...,np.newaxis]
+            Zcx = (spec_v + spec_h)*(1-rhv) / 2 - noise_combined[...,np.newaxis]
+            # Comparison with the LV1 files indicates, that the reflectivity might
+            # be a factor of 2 (3dB) too high
+            Z /= 2
+            Zcx /= 2
+            noise_combined /= 2
+        elif PolMode == 'LDR':
+            Z = spec_tot
+            Zcx = spec_h
+            noise_combined = noise_v
+            Z = xr.where(Z < 1e-8, 0, Z) # not quite sure here
+            noise_h_thres = (noise_h*1.01)[...,np.newaxis]
+            Zcx = xr.where(Zcx < noise_h_thres, 0, Zcx) # from a single spectrum
+
         print(Z.shape)
 
-        # Comparison with the LV1 files indicates, that the reflectivity might
-        # be a factor of 2 (3dB) too high
-        Z /= 2
-        Zcx /= 2
-        noise_combined /= 2
 
         Z[np.isnan(Z)] = 0
         Z[mask] = 0
@@ -219,6 +239,8 @@ def load_rpgbinary(filename):
                 ),
             #attrs=dict(),
         )
+        if PolMode == 'LDR':
+            ds['noise_cx'] = (('time', 'range'), noise_h)
         datatree[f"chirp{sel_chirp+1}"] = xr.DataTree(ds)
 
     return datatree
